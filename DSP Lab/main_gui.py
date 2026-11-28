@@ -24,6 +24,7 @@ COMPARE_DIR = os.path.join(TASK4_DIR, "Test Cases-20261024T083237Z-1-001", "Test
 DC_DIR = os.path.join(TASK4_DIR, "Remove DC component-20261024T083221Z-1-001", "Remove DC component")
 CONV_DIR = os.path.join(ROOT, "conv")
 TIME_DIR = os.path.join(ROOT, "Labs", "task4")
+FIR_DIR = os.path.join(ROOT, "Labs", "drive-download-20261128T190838Z-1-001")
 
 STEM_LIMIT = 300
 HISTORY_LIMIT = 30
@@ -34,7 +35,7 @@ SECTIONS = [
     ("Arithmetic", ["add", "sub", "conv", "add_files", "mul", "square", "norm", "acc"]),
     ("Quantization", ["quant"]),
     ("Frequency Domain", ["dft", "dominant", "modify", "remove_dc", "idft", "load_freq", "save_freq"]),
-    ("Time Domain", ["smooth", "d1", "d2", "shift", "fold", "fold_shift", "remove_dc_time"]),
+    ("Time Domain", ["smooth", "d1", "d2", "shift", "fold", "fold_shift", "remove_dc_time", "fir"]),
 ]
 
 
@@ -77,6 +78,9 @@ def run_shift_fold():
 def run_dc_time():
     return [("Remove DC (Time Domain)", load_module(DC_DIR, "CompareSignals").run_dc_time_test())]
 
+def run_fir():
+    return load_module(FIR_DIR, "CompareSignal").run_fir_tests()
+
 
 TEST_SUITES = [
     ("Task 1 Tests", run_task1),
@@ -90,6 +94,7 @@ TEST_SUITES = [
     ("Derivative Test", run_derivative),
     ("Shift & Fold Tests", run_shift_fold),
     ("Remove DC (Time Domain) Test", run_dc_time),
+    ("FIR Filtering Tests", run_fir),
 ]
 
 
@@ -403,6 +408,123 @@ class ModifyComponentDialog(QDialog):
         self.owner.modify_component(self.k.value(), self.amp.value(), self.phase.value())
 
 
+class FIRDialog(QDialog):
+    def __init__(self, window):
+        super().__init__(window)
+        self.setWindowTitle("FIR Filtering")
+        self.setMinimumWidth(440)
+
+        self.input_box = QComboBox()
+        for slot, data in window.signals.items():
+            if data is not None:
+                self.input_box.addItem(f"Signal {slot}  ({len(data[1])} samples)", slot)
+        self.input_box.addItem("None - compute coefficients only", None)
+        target_row = self.input_box.findData(window.target)
+        if target_row >= 0:
+            self.input_box.setCurrentIndex(target_row)
+
+        self.type_box = QComboBox()
+        self.type_box.addItems(dsp_logic.FILTER_TYPES)
+
+        self.fs = self.make_field(8000, " Hz")
+        self.f1 = self.make_field(1500, " Hz")
+        self.f2 = self.make_field(2500, " Hz")
+        self.attenuation = self.make_field(50, " dB")
+        self.transition = self.make_field(500, " Hz")
+        self.f1_label = QLabel()
+        self.f2_label = QLabel("Cutoff F2")
+
+        form = QFormLayout()
+        form.addRow("Input signal", self.input_box)
+        form.addRow("Filter type", self.type_box)
+        form.addRow("Sampling frequency", self.fs)
+        form.addRow(self.f1_label, self.f1)
+        form.addRow(self.f2_label, self.f2)
+        form.addRow("Stopband attenuation", self.attenuation)
+        form.addRow("Transition band", self.transition)
+
+        load_btn = QPushButton("Load Specifications File...")
+        load_btn.setObjectName("ghost")
+        load_btn.clicked.connect(self.choose_specs_file)
+
+        self.preview = QLabel()
+        self.preview.setObjectName("muted")
+        self.preview.setWordWrap(True)
+
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
+        layout.addLayout(form)
+        layout.addWidget(load_btn)
+        layout.addWidget(self.preview)
+        layout.addWidget(self.buttons)
+
+        self.type_box.currentIndexChanged.connect(self.update_preview)
+        for field in (self.fs, self.f1, self.f2, self.attenuation, self.transition):
+            field.valueChanged.connect(self.update_preview)
+        self.update_preview()
+
+    def make_field(self, value, suffix):
+        field = QDoubleSpinBox()
+        field.setDecimals(3)
+        field.setRange(0, 1e9)
+        field.setValue(value)
+        field.setSuffix(suffix)
+        return field
+
+    def specs(self):
+        filter_type = self.type_box.currentText()
+        f2 = self.f2.value() if filter_type.startswith("Band") else None
+        return (filter_type, self.fs.value(), self.attenuation.value(),
+                self.transition.value(), self.f1.value(), f2)
+
+    def input_slot(self):
+        return self.input_box.currentData()
+
+    def update_preview(self):
+        is_band = self.type_box.currentText().startswith("Band")
+        self.f1_label.setText("Cutoff F1" if is_band else "Cutoff FC")
+        self.f2_label.setVisible(is_band)
+        self.f2.setVisible(is_band)
+        try:
+            indices, _, window_name = dsp_logic.design_fir_filter(*self.specs())
+            self.preview.setText(f"Window: {window_name}  ·  N = {len(indices)} coefficients")
+            valid = True
+        except ValueError as e:
+            self.preview.setText(str(e))
+            valid = False
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(valid)
+
+    def choose_specs_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Load Filter Specifications", "", FILE_FILTER)
+        if path:
+            self.load_specs(path)
+
+    def load_specs(self, path):
+        try:
+            specs = dsp_logic.read_filter_specs(path)
+            type_row = self.type_box.findText(specs["FilterType"], Qt.MatchFixedString)
+            if type_row < 0:
+                raise ValueError(f"unknown filter type '{specs['FilterType']}'")
+            is_band = specs["FilterType"].lower().startswith("band")
+            values = [(self.fs, specs["FS"]), (self.attenuation, specs["StopBandAttenuation"]),
+                      (self.transition, specs["TransitionBand"]),
+                      (self.f1, specs["F1" if is_band else "FC"])]
+            if is_band:
+                values.append((self.f2, specs["F2"]))
+            values = [(field, float(text)) for field, text in values]
+        except (OSError, KeyError, ValueError) as e:
+            QMessageBox.warning(self, "Invalid Specifications", f"Could not read the specifications file:\n{e}")
+            return
+        self.type_box.setCurrentIndex(type_row)
+        for field, value in values:
+            field.setValue(value)
+
+
 class TestReportDialog(QDialog):
     def __init__(self, results, colors, parent):
         super().__init__(parent)
@@ -421,11 +543,23 @@ class TestReportDialog(QDialog):
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(8)
         layout.addWidget(header)
+
+        rows = QWidget()
+        rows.setObjectName("sidebarContent")
+        rows_layout = QVBoxLayout(rows)
+        rows_layout.setContentsMargins(0, 0, 0, 0)
+        rows_layout.setSpacing(8)
         for name, ok in results:
             row_color = colors["ok"] if ok else colors["bad"]
             mark = "✓ PASSED" if ok else "✗ FAILED"
             label = QLabel(f"<span style='color:{row_color}; font-weight:600'>{mark}</span>&nbsp;&nbsp;{name}")
-            layout.addWidget(label)
+            rows_layout.addWidget(label)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(rows)
+        scroll.setMinimumHeight(min(rows.sizeHint().height() + 4, 420))
+        layout.addWidget(scroll)
 
         close_btn = QPushButton("Close")
         close_btn.setObjectName("primary")
@@ -495,6 +629,7 @@ class MainWindow(QMainWindow):
             ("fold", "Fold Signal", None, "Fold the target signal: y(n) = x(-n)", lambda: self.apply_to_target(dsp_logic.fold_signal, "folded")),
             ("fold_shift", "Delay / Advance Folded...", None, "Fold the target signal, then delay or advance it by k steps", self.action_fold_shift),
             ("remove_dc_time", "Remove DC (Time Domain)", None, "Subtract the mean from every sample", lambda: self.apply_to_target(lambda x, y: (x, dsp_logic.remove_dc_time_domain(y)), "DC component removed (mean subtracted)")),
+            ("fir", "FIR Filtering...", "Ctrl+F", "Design a low, high, band pass or band stop FIR filter and apply it", self.action_fir),
             ("undo", "Undo", "Ctrl+Z", "Undo the last change", self.action_undo),
             ("redo", "Redo", "Ctrl+Y", "Redo the last undone change", self.action_redo),
             ("theme", "Toggle Dark Mode", "Ctrl+T", "Switch between light and dark theme", self.toggle_theme),
@@ -1102,6 +1237,53 @@ class MainWindow(QMainWindow):
         k = self.ask_shift()
         if k is not None:
             self.apply_to_target(lambda x, y: dsp_logic.shift_signal(*dsp_logic.fold_signal(x, y), k), f"folded and {self.describe_shift(k)}")
+
+    def action_fir(self):
+        dialog = FIRDialog(self)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        specs = dialog.specs()
+        filter_type = specs[0]
+        try:
+            h_x, h, window_name = dsp_logic.design_fir_filter(*specs)
+        except ValueError as e:
+            QMessageBox.critical(self, "Error", str(e))
+            return
+
+        slot = dialog.input_slot()
+        if slot is None:
+            slot = self.target
+            x, y = h_x, h
+            message = f"{filter_type} coefficients shown in Signal {slot}"
+        else:
+            data = self.signals[slot]
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                x, y = dsp_logic.convolve_signals(data[0], data[1], h_x, h)
+            finally:
+                QApplication.restoreOverrideCursor()
+            message = f"{filter_type} filter applied to Signal {slot}"
+
+        self.checkpoint()
+        self.signals[slot] = (list(x), list(y))
+        self.target_box.setCurrentIndex(slot - 1)
+        self.view = "time"
+        self.refresh()
+        self.status(f"{message}  ({window_name} window, N = {len(h)})")
+        self.save_coefficients(filter_type, h_x, h)
+
+    def save_coefficients(self, filter_type, indices, coefficients):
+        default_name = filter_type.title().replace(" ", "") + "Coefficients.txt"
+        path, _ = QFileDialog.getSaveFileName(self, "Save Filter Coefficients", default_name, FILE_FILTER)
+        if not path:
+            return
+        if not path.endswith(".txt"):
+            path += ".txt"
+        try:
+            dsp_logic.save_signal(path, indices, coefficients)
+            self.status(f"Coefficients saved to {os.path.basename(path)}")
+        except OSError as e:
+            QMessageBox.critical(self, "Error", f"Failed to save coefficients:\n{e}")
 
     # --- Test suites ---
 

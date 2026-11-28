@@ -317,3 +317,105 @@ def remove_dc_time_domain(y):
     for value in y:
         result.append(value - mean)
     return result
+
+FILTER_TYPES = ["Low pass", "High pass", "Band pass", "Band stop"]
+MAX_FILTER_LENGTH = 10001
+
+WINDOWS = [
+    ("Rectangular", 21, 0.9),
+    ("Hanning", 44, 3.1),
+    ("Hamming", 53, 3.3),
+    ("Blackman", 74, 5.5),
+]
+
+def read_filter_specs(filepath):
+    specs = {}
+    with open(filepath, 'r') as f:
+        for line in f:
+            if "=" in line:
+                key, value = line.split("=", 1)
+                specs[key.strip()] = value.strip()
+    return specs
+
+def choose_window(stop_attenuation):
+    for name, max_attenuation, transition_factor in WINDOWS:
+        if stop_attenuation <= max_attenuation:
+            return name, transition_factor
+    raise ValueError("Stopband attenuation above 74 dB is not supported by these windows.")
+
+def window_value(name, n, N):
+    if name == "Hanning":
+        return 0.5 + 0.5 * math.cos(2 * math.pi * n / N)
+    if name == "Hamming":
+        return 0.54 + 0.46 * math.cos(2 * math.pi * n / N)
+    if name == "Blackman":
+        return (0.42 + 0.5 * math.cos(2 * math.pi * n / (N - 1))
+                + 0.08 * math.cos(4 * math.pi * n / (N - 1)))
+    return 1.0
+
+def low_pass_response(n, fc):
+    if n == 0:
+        return 2 * fc
+    angle = n * 2 * math.pi * fc
+    return 2 * fc * math.sin(angle) / angle
+
+def ideal_response(filter_type, n, fc1, fc2=None):
+    if filter_type == "Low pass":
+        return low_pass_response(n, fc1)
+
+    delta = 1 if n == 0 else 0
+    if filter_type == "High pass":
+        return delta - low_pass_response(n, fc1)
+
+    band = low_pass_response(n, fc2) - low_pass_response(n, fc1)
+    if filter_type == "Band pass":
+        return band
+    return delta - band
+
+def design_fir_filter(filter_type, fs, stop_attenuation, transition_band, f1, f2=None):
+    matches = [t for t in FILTER_TYPES if t.lower() == filter_type.strip().lower()]
+    if not matches:
+        raise ValueError(f"Unknown filter type: {filter_type}")
+    filter_type = matches[0]
+    is_band = filter_type.startswith("Band")
+
+    if fs <= 0 or transition_band <= 0:
+        raise ValueError("Sampling frequency and transition band must be positive.")
+    if is_band and (f2 is None or f1 >= f2):
+        raise ValueError("Band filters need F1 smaller than F2.")
+
+    window_name, transition_factor = choose_window(stop_attenuation)
+
+    delta_f = transition_band / fs
+    N = math.ceil(round(transition_factor / delta_f, 9))
+    if N % 2 == 0:
+        N += 1
+    if N < 3 or N > MAX_FILTER_LENGTH:
+        raise ValueError(f"The transition band gives N = {N}; it must be between 3 and {MAX_FILTER_LENGTH}.")
+
+    half_band = transition_band / 2
+    if filter_type == "Low pass":
+        edges = [f1 + half_band]
+    elif filter_type == "High pass":
+        edges = [f1 - half_band]
+    elif filter_type == "Band pass":
+        edges = [f1 - half_band, f2 + half_band]
+    else:
+        edges = [f1 + half_band, f2 - half_band]
+
+    normalized = [edge / fs for edge in edges]
+    for value in normalized:
+        if value <= 0 or value >= 0.5:
+            raise ValueError("Adjusted cutoff frequencies must lie between 0 and FS/2.")
+    if is_band and normalized[0] >= normalized[1]:
+        raise ValueError("The transition band is too wide for this F1 to F2 range.")
+
+    half = (N - 1) // 2
+    positive_side = []
+    for n in range(half + 1):
+        hd = ideal_response(filter_type, n, *normalized)
+        positive_side.append(hd * window_value(window_name, n, N))
+
+    coefficients = positive_side[:0:-1] + positive_side
+    indices = list(range(-half, half + 1))
+    return indices, coefficients, window_name
