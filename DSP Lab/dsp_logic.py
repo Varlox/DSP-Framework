@@ -419,3 +419,44 @@ def design_fir_filter(filter_type, fs, stop_attenuation, transition_band, f1, f2
     coefficients = positive_side[:0:-1] + positive_side
     indices = list(range(-half, half + 1))
     return indices, coefficients, window_name
+
+def normalized_correlation(y1, y2, periodic=True):
+    if not y1 or not y2:
+        raise ValueError("Both signals need at least one sample.")
+
+    x1 = list(y1)
+    x2 = list(y2)
+    if len(x1) != len(x2):
+        padded_length = len(x1) + len(x2) - 1
+        x1 = x1 + [0.0] * (padded_length - len(x1))
+        x2 = x2 + [0.0] * (padded_length - len(x2))
+    N = len(x1)
+
+    energy1 = 0.0
+    energy2 = 0.0
+    for n in range(N):
+        energy1 += x1[n] ** 2
+        energy2 += x2[n] ** 2
+    if energy1 == 0 or energy2 == 0:
+        raise ValueError("A signal whose samples are all zero has no normalized correlation.")
+    denominator = math.sqrt(energy1 * energy2) / N
+
+    result = []
+    for j in range(N):
+        total = 0.0
+        for n in range(N):
+            if periodic:
+                total += x1[n] * x2[(n + j) % N]
+            elif n + j < N:
+                total += x1[n] * x2[n + j]
+        r12 = total / N
+        result.append(r12 / denominator)
+
+    return list(range(N)), result
+
+def time_delay(correlation, ts):
+    best_lag = 0
+    for j in range(len(correlation)):
+        if abs(correlation[j]) > abs(correlation[best_lag]):
+            best_lag = j
+    return best_lag, best_lag * ts

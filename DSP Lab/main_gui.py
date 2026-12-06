@@ -1,7 +1,7 @@
 import sys
 import os
 import math
-import importlib
+import importlib.util
 import numpy as np
 from PyQt5.QtCore import Qt, QSettings, pyqtSignal
 from PyQt5.QtGui import QKeySequence
@@ -9,7 +9,8 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QH
                              QFormLayout, QAction, QFileDialog, QInputDialog, QMessageBox,
                              QLabel, QFrame, QPushButton, QButtonGroup, QComboBox, QScrollArea,
                              QDialog, QDialogButtonBox, QSpinBox, QDoubleSpinBox, QTableWidget,
-                             QTableWidgetItem, QHeaderView, QAbstractItemView, QSizePolicy)
+                             QTableWidgetItem, QHeaderView, QAbstractItemView, QSizePolicy,
+                             QCheckBox)
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas, NavigationToolbar2QT
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator
@@ -25,6 +26,7 @@ DC_DIR = os.path.join(TASK4_DIR, "Remove DC component-20261024T083221Z-1-001", "
 CONV_DIR = os.path.join(ROOT, "conv")
 TIME_DIR = os.path.join(ROOT, "Labs", "task4")
 FIR_DIR = os.path.join(ROOT, "Labs", "drive-download-20261128T190838Z-1-001")
+CORR_DIR = os.path.join(ROOT, "task 6", "drive-download-20261206T091734Z-1-001")
 
 STEM_LIMIT = 300
 HISTORY_LIMIT = 30
@@ -36,13 +38,20 @@ SECTIONS = [
     ("Quantization", ["quant"]),
     ("Frequency Domain", ["dft", "dominant", "modify", "remove_dc", "idft", "load_freq", "save_freq"]),
     ("Time Domain", ["smooth", "d1", "d2", "shift", "fold", "fold_shift", "remove_dc_time", "fir"]),
+    ("Correlation", ["corr", "delay"]),
 ]
 
 
 def load_module(folder, name):
     if folder not in sys.path:
         sys.path.insert(0, folder)
-    return importlib.import_module(name)
+    key = f"{name}@{folder}"
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, os.path.join(folder, name + ".py"))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        spec.loader.exec_module(module)
+    return sys.modules[key]
 
 
 def run_task1():
@@ -81,6 +90,9 @@ def run_dc_time():
 def run_fir():
     return load_module(FIR_DIR, "CompareSignal").run_fir_tests()
 
+def run_correlation():
+    return load_module(CORR_DIR, "CompareSignal").run_correlation_tests()
+
 
 TEST_SUITES = [
     ("Task 1 Tests", run_task1),
@@ -95,6 +107,7 @@ TEST_SUITES = [
     ("Shift & Fold Tests", run_shift_fold),
     ("Remove DC (Time Domain) Test", run_dc_time),
     ("FIR Filtering Tests", run_fir),
+    ("Correlation Tests", run_correlation),
 ]
 
 
@@ -525,6 +538,71 @@ class FIRDialog(QDialog):
             field.setValue(value)
 
 
+class CorrelationDialog(QDialog):
+    def __init__(self, window, with_delay=False):
+        super().__init__(window)
+        self.setWindowTitle("Time Delay Analysis" if with_delay else "Correlation")
+        self.setMinimumWidth(420)
+        self.signals = window.signals
+
+        self.first = QComboBox()
+        self.second = QComboBox()
+        for slot, data in window.signals.items():
+            if data is not None:
+                for box in (self.first, self.second):
+                    box.addItem(f"Signal {slot}  ({len(data[1])} samples)", slot)
+        if self.second.count() > 1:
+            self.second.setCurrentIndex(1)
+
+        self.periodic = QCheckBox("Periodic signals (circular shift)")
+        self.periodic.setChecked(True)
+        self.ts = QDoubleSpinBox()
+        self.ts.setDecimals(6)
+        self.ts.setRange(0.000001, 1e6)
+        self.ts.setValue(1.0)
+        self.ts.setSuffix(" s")
+
+        form = QFormLayout()
+        form.addRow("First signal x1", self.first)
+        form.addRow("Second signal x2", self.second)
+        if with_delay:
+            form.addRow("Sampling period Ts", self.ts)
+        else:
+            form.addRow("", self.periodic)
+
+        self.hint = QLabel()
+        self.hint.setObjectName("muted")
+        self.hint.setWordWrap(True)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
+        layout.addLayout(form)
+        layout.addWidget(self.hint)
+        layout.addWidget(buttons)
+
+        self.first.currentIndexChanged.connect(self.update_hint)
+        self.second.currentIndexChanged.connect(self.update_hint)
+        self.update_hint()
+
+    def update_hint(self):
+        first, second = self.first.currentData(), self.second.currentData()
+        n1, n2 = len(self.signals[first][1]), len(self.signals[second][1])
+        kind = "Autocorrelation" if first == second else "Cross-correlation"
+        if n1 == n2:
+            self.hint.setText(f"{kind}  ·  N = {n1}")
+        else:
+            self.hint.setText(f"{kind}  ·  lengths differ, both are zero-padded to "
+                              f"N = {n1} + {n2} - 1 = {n1 + n2 - 1}")
+
+    def choice(self):
+        return self.first.currentData(), self.second.currentData(), self.periodic.isChecked(), self.ts.value()
+
+
 class TestReportDialog(QDialog):
     def __init__(self, results, colors, parent):
         super().__init__(parent)
@@ -630,6 +708,8 @@ class MainWindow(QMainWindow):
             ("fold_shift", "Delay / Advance Folded...", None, "Fold the target signal, then delay or advance it by k steps", self.action_fold_shift),
             ("remove_dc_time", "Remove DC (Time Domain)", None, "Subtract the mean from every sample", lambda: self.apply_to_target(lambda x, y: (x, dsp_logic.remove_dc_time_domain(y)), "DC component removed (mean subtracted)")),
             ("fir", "FIR Filtering...", "Ctrl+F", "Design a low, high, band pass or band stop FIR filter and apply it", self.action_fir),
+            ("corr", "Correlation...", None, "Normalized cross-correlation of two signals, or autocorrelation of one", self.action_correlation),
+            ("delay", "Time Delay Analysis...", None, "Estimate the delay between two periodic signals", self.action_time_delay),
             ("undo", "Undo", "Ctrl+Z", "Undo the last change", self.action_undo),
             ("redo", "Redo", "Ctrl+Y", "Redo the last undone change", self.action_redo),
             ("theme", "Toggle Dark Mode", "Ctrl+T", "Switch between light and dark theme", self.toggle_theme),
@@ -796,7 +876,8 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(a["redo"])
 
         for title, keys in (("Arithmetic Operations", SECTIONS[1][1]), ("Quantization", SECTIONS[2][1]),
-                            ("Frequency Domain", SECTIONS[3][1]), ("Time Domain", SECTIONS[4][1])):
+                            ("Frequency Domain", SECTIONS[3][1]), ("Time Domain", SECTIONS[4][1]),
+                            ("Correlation", SECTIONS[5][1])):
             menu = bar.addMenu(title)
             for key in keys:
                 menu.addAction(a[key])
@@ -1284,6 +1365,45 @@ class MainWindow(QMainWindow):
             self.status(f"Coefficients saved to {os.path.basename(path)}")
         except OSError as e:
             QMessageBox.critical(self, "Error", f"Failed to save coefficients:\n{e}")
+
+    # --- Correlation ---
+
+    def run_correlation_dialog(self, with_delay):
+        if all(data is None for data in self.signals.values()):
+            QMessageBox.warning(self, "No Signal", "Load at least one signal first (Ctrl+O).")
+            return None
+        dialog = CorrelationDialog(self, with_delay)
+        if dialog.exec_() != QDialog.Accepted:
+            return None
+        first, second, periodic, ts = dialog.choice()
+        try:
+            x, rho = dsp_logic.normalized_correlation(self.signals[first][1], self.signals[second][1],
+                                                      periodic or with_delay)
+        except ValueError as e:
+            QMessageBox.critical(self, "Error", str(e))
+            return None
+        self.checkpoint()
+        self.signals[self.target] = (x, rho)
+        self.view = "time"
+        self.refresh()
+        kind = "Autocorrelation" if first == second else "Cross-correlation"
+        return f"{kind} of Signal {first} and Signal {second}", rho, ts
+
+    def action_correlation(self):
+        result = self.run_correlation_dialog(with_delay=False)
+        if result is not None:
+            self.status(f"{result[0]} stored in Signal {self.target}")
+
+    def action_time_delay(self):
+        result = self.run_correlation_dialog(with_delay=True)
+        if result is None:
+            return
+        title, rho, ts = result
+        lag, delay = dsp_logic.time_delay(rho, ts)
+        self.status(f"Time delay = {delay:g} s (lag {lag}); correlation stored in Signal {self.target}")
+        QMessageBox.information(self, "Time Delay",
+                                f"{title}\n\nMaximum |ρ| = {abs(rho[lag]):.4f} at lag j = {lag}\n"
+                                f"Time delay = j × Ts = {lag} × {ts:g} = {delay:g} s")
 
     # --- Test suites ---
 
